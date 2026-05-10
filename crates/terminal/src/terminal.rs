@@ -397,6 +397,7 @@ impl TerminalBuilder {
 
             selection_head: None,
             breadcrumb_text: String::new(),
+            title_from_shell: None,
             scroll_px: px(0.),
             next_link_id: 0,
             selection_phase: SelectionPhase::Ended,
@@ -628,6 +629,7 @@ impl TerminalBuilder {
 
                 selection_head: None,
                 breadcrumb_text: String::new(),
+                title_from_shell: None,
                 scroll_px: px(0.),
                 next_link_id: 0,
                 selection_phase: SelectionPhase::Ended,
@@ -865,6 +867,7 @@ pub struct Terminal {
     pub selection_head: Option<AlacPoint>,
 
     pub breadcrumb_text: String,
+    title_from_shell: Option<String>,
     title_override: Option<String>,
     scroll_px: Pixels,
     next_link_id: usize,
@@ -953,12 +956,16 @@ impl Terminal {
                     }
                 }
 
-                self.breadcrumb_text = title;
+                self.breadcrumb_text = title.clone();
+                self.title_from_shell = Some(title);
                 cx.emit(Event::BreadcrumbsChanged);
+                cx.emit(Event::TitleChanged);
             }
             AlacTermEvent::ResetTitle => {
                 self.breadcrumb_text = String::new();
+                self.title_from_shell = None;
                 cx.emit(Event::BreadcrumbsChanged);
+                cx.emit(Event::TitleChanged);
             }
             AlacTermEvent::ClipboardStore(_, data) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(data))
@@ -2168,6 +2175,15 @@ impl Terminal {
                 .title_override
                 .as_ref()
                 .map(|title_override| title_override.to_string())
+                .or_else(|| {
+                    self.title_from_shell.as_ref().map(|title| {
+                        if truncate {
+                            truncate_and_trailoff(title, MAX_CHARS)
+                        } else {
+                            title.clone()
+                        }
+                    })
+                })
                 .unwrap_or_else(|| match &self.terminal_type {
                     TerminalType::Pty { info, .. } => info
                         .current
