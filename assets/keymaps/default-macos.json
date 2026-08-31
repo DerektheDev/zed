@@ -1103,6 +1103,7 @@
       "shift-space": "git::StageRange",
       "cmd-y": "git::StageFile",
       "cmd-shift-y": "git::UnstageFile",
+      "cmd-alt-v": "git::ToggleViewed",
       "cmd-alt-c": "workspace::CopyPath",
       "alt-cmd-shift-c": "workspace::CopyRelativePath",
       "alt-down": "git_panel::FocusEditor",
@@ -1131,6 +1132,7 @@
       "cmd-ctrl-y": "git::StageAll",
       "cmd-ctrl-shift-y": "git::UnstageAll",
       "cmd-alt-z": "git::RestoreAndNext",
+      "cmd-alt-v": "git::ToggleViewed",
     },
   },
   {

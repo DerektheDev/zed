@@ -1039,6 +1039,7 @@
       "enter": "menu::Confirm",
       "alt-y": "git::StageFile",
       "alt-shift-y": "git::UnstageFile",
+      "alt-v": "git::ToggleViewed",
       "ctrl-alt-y": "git::ToggleStaged",
       "space": "git::ToggleStaged",
       "shift-space": "git::StageRange",
@@ -1099,6 +1100,7 @@
       "ctrl-space": "git::StageAll",
       "ctrl-shift-space": "git::UnstageAll",
       "ctrl-k ctrl-r": "git::RestoreAndNext",
+      "alt-v": "git::ToggleViewed",
     },
   },
   {

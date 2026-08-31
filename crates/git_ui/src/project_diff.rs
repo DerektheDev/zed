@@ -74,6 +74,10 @@ pub struct ProjectDiff {
 }
 
 impl ProjectDiff {
+    pub(crate) fn diff(&self) -> &Entity<DiffMultibuffer> {
+        &self.diff
+    }
+
     pub(crate) fn register(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
         workspace.register_action(Self::deploy);
         workspace.register_action(|workspace, _: &DiffHead, window, cx| {

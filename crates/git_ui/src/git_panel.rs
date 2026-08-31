@@ -1,6 +1,7 @@
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
 
+use crate::branch_diff::BranchDiff;
 use crate::commit_context_menu::{
     CommitContextMenuData, CommitContextMenuSource, commit_context_menu,
 };
@@ -13,6 +14,7 @@ use crate::remote_output::{self, RemoteAction, SuccessMessage};
 use crate::solo_diff_view::SoloDiffView;
 use crate::staged_diff::StagedDiff;
 use crate::unstaged_diff::UnstagedDiff;
+use crate::viewed_files::{Check, ContentCheck, ContentId, FileStat, Fingerprint, ViewedFiles};
 use crate::{branch_picker, picker_prompt, render_remote_button};
 use crate::{
     git_panel_settings::GitPanelSettings, git_status_icon, repository_selector::RepositorySelector,
@@ -1092,6 +1094,8 @@ pub struct GitPanel {
     commit_template: Option<GitCommitTemplate>,
     bulk_staging: Option<BulkStaging>,
     stash_entries: GitStash,
+    viewed_files: ViewedFiles,
+    viewed_content_checks: Task<()>,
     active_tab: GitPanelTab,
     commit_history_scroll_handle: UniformListScrollHandle,
     commit_history: CommitHistory,
@@ -1345,6 +1349,16 @@ impl GitPanel {
             )
             .detach();
 
+            // Editing a file usually leaves its Git status untouched, so status
+            // events alone would let a viewed mark outlive the diff it belongs
+            // to. Worktree updates are what actually signal a content change.
+            cx.subscribe_in(&project, window, |this, _project, event, window, cx| {
+                if matches!(event, project::Event::WorktreeUpdatedEntries(_, _)) {
+                    this.verify_viewed_files(window, cx);
+                }
+            })
+            .detach();
+
             let mut this = Self {
                 active_repository,
                 commit_editor,
@@ -1393,6 +1407,8 @@ impl GitPanel {
                 entry_count: 0,
                 bulk_staging: None,
                 stash_entries: Default::default(),
+                viewed_files: ViewedFiles::default(),
+                viewed_content_checks: Task::ready(()),
                 active_tab: GitPanelTab::Changes,
                 commit_history_scroll_handle: UniformListScrollHandle::new(),
                 commit_history: CommitHistory::Loading,
@@ -3067,6 +3083,242 @@ impl GitPanel {
         if status_entry.staging != StageStatus::Unstaged {
             self.change_file_stage(false, vec![status_entry.clone()], cx);
         }
+    }
+
+    pub(crate) fn is_viewed(&self, repo_path: &RepoPath, cx: &App) -> bool {
+        let Some(repo) = self.active_repository.as_ref() else {
+            return false;
+        };
+        self.viewed_files.is_viewed(repo.read(cx).id, repo_path)
+    }
+
+    /// The stat data a viewed mark is gated on. `None` means the file has no
+    /// working copy, as for a deletion.
+    fn file_stat(&self, repo_path: &RepoPath, cx: &App) -> Option<FileStat> {
+        let repo = self.active_repository.as_ref()?;
+        let project_path = repo.read(cx).repo_path_to_project_path(repo_path, cx)?;
+        let worktree = self
+            .project
+            .read(cx)
+            .worktree_for_id(project_path.worktree_id, cx)?;
+        let entry = worktree.read(cx).entry_for_path(&project_path.path)?;
+        Some(FileStat {
+            mtime: entry.mtime,
+            size: entry.size,
+        })
+    }
+
+    fn toggle_viewed(
+        &mut self,
+        _: &git::ToggleViewed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .get_selected_entry()
+            .and_then(GitListEntry::status_entry)
+            .cloned()
+        else {
+            return;
+        };
+        let viewed = !self.is_viewed(&entry.repo_path, cx);
+        self.set_viewed(&entry.repo_path, viewed, window, cx);
+    }
+
+    pub(crate) fn set_viewed(
+        &mut self,
+        repo_path: &RepoPath,
+        viewed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+        let repository_id = repo.read(cx).id;
+
+        if !viewed {
+            self.viewed_files.mark_unviewed(repository_id, repo_path);
+            self.set_diff_views_folded(repo_path, false, cx);
+            cx.notify();
+            return;
+        }
+
+        let Some(stat) = self.file_stat(repo_path, cx) else {
+            // Nothing in the working tree to hash, as for a deletion. Such a
+            // diff is fixed by the committed blob alone.
+            self.viewed_files.mark_viewed(
+                repository_id,
+                repo_path.clone(),
+                Fingerprint {
+                    stat: None,
+                    content: ContentId::NoWorkingCopy,
+                },
+            );
+            self.set_diff_views_folded(repo_path, true, cx);
+            cx.notify();
+            return;
+        };
+
+        let Some(project_path) = repo.read(cx).repo_path_to_project_path(repo_path, cx) else {
+            return;
+        };
+        let buffer = self
+            .project
+            .update(cx, |project, cx| project.open_buffer(project_path, cx));
+        let repo_path = repo_path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(content) = hash_buffer_content(buffer, cx).await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.viewed_files.mark_viewed(
+                    repository_id,
+                    repo_path.clone(),
+                    Fingerprint {
+                        stat: Some(stat),
+                        content,
+                    },
+                );
+                this.set_diff_views_folded(&repo_path, true, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Collapses or expands a single file's section in every open diff view, so
+    /// that marking a file viewed hides the diff just reviewed.
+    fn set_diff_views_folded(&self, repo_path: &RepoPath, folded: bool, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let project_diffs = workspace
+            .read(cx)
+            .items_of_type::<ProjectDiff>(cx)
+            .collect::<Vec<_>>();
+        let branch_diffs = workspace
+            .read(cx)
+            .items_of_type::<BranchDiff>(cx)
+            .collect::<Vec<_>>();
+        for diff in project_diffs {
+            let multibuffer = diff.read(cx).diff().clone();
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.set_path_folded(repo_path, folded, cx)
+            });
+        }
+        for diff in branch_diffs {
+            let multibuffer = diff.read(cx).diff().clone();
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.set_path_folded(repo_path, folded, cx)
+            });
+        }
+    }
+
+    /// Reconciles viewed marks against the changeset as it now stands: drops
+    /// marks for files that have left it or whose diff base has moved, and
+    /// re-hashes files whose stat data has moved.
+    fn reconcile_viewed_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+        let repository_id = repo.read(cx).id;
+        let head = repo
+            .read(cx)
+            .head_commit
+            .as_ref()
+            .map(|commit| commit.sha.clone());
+
+        // Every diff in these views is taken against HEAD, so when HEAD moves,
+        // no mark describes a diff that is still on screen.
+        if self.viewed_files.set_head(repository_id, head) {
+            cx.notify();
+        }
+
+        // A file that leaves the changeset should be reviewed afresh if it
+        // comes back.
+        let paths = self
+            .change_entries_by_path()
+            .map(|entry| entry.repo_path.clone())
+            .collect::<HashSet<_>>();
+        self.viewed_files
+            .retain(repository_id, |path| paths.contains(path));
+
+        self.verify_viewed_files(window, cx);
+    }
+
+    /// Re-checks marked files against the working tree. Editing a file does not
+    /// necessarily change its Git status, so this runs on file changes as well
+    /// as on status changes, or a mark would outlive the diff it belongs to.
+    fn verify_viewed_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+        let repository_id = repo.read(cx).id;
+
+        let mut invalidated_any = false;
+        let mut needs_content_check = Vec::new();
+        let marked_paths = self
+            .change_entries_by_path()
+            .map(|entry| entry.repo_path.clone())
+            .filter(|repo_path| self.viewed_files.is_viewed(repository_id, repo_path))
+            .collect::<HashSet<_>>();
+        for repo_path in marked_paths {
+            let stat = self.file_stat(&repo_path, cx);
+            match self.viewed_files.check(repository_id, &repo_path, stat) {
+                Check::NotViewed | Check::Viewed => {}
+                Check::NeedsContentCheck => {
+                    if let Some(stat) = stat {
+                        needs_content_check.push((repo_path, stat));
+                    }
+                }
+                Check::Stale => {
+                    self.set_diff_views_folded(&repo_path, false, cx);
+                    invalidated_any = true;
+                }
+            }
+        }
+
+        if invalidated_any {
+            cx.notify();
+        }
+        if needs_content_check.is_empty() {
+            self.viewed_content_checks = Task::ready(());
+            return;
+        }
+
+        let project = self.project.clone();
+        self.viewed_content_checks = cx.spawn_in(window, async move |this, cx| {
+            for (repo_path, stat) in needs_content_check {
+                let project_path = repo.read_with(cx, |repo, cx| {
+                    repo.repo_path_to_project_path(&repo_path, cx)
+                });
+                let Some(project_path) = project_path else {
+                    continue;
+                };
+                let buffer =
+                    project.update(cx, |project, cx| project.open_buffer(project_path, cx));
+                let Some(content) = hash_buffer_content(buffer, cx).await else {
+                    continue;
+                };
+                let resolved = this.update(cx, |this, cx| {
+                    let outcome = this.viewed_files.resolve_content_check(
+                        repository_id,
+                        &repo_path,
+                        stat,
+                        content,
+                    );
+                    if outcome == ContentCheck::Invalidated {
+                        this.set_diff_views_folded(&repo_path, false, cx);
+                        cx.notify();
+                    }
+                });
+                if resolved.is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     fn stage_section(
@@ -5216,6 +5468,8 @@ impl GitPanel {
             editor.set_placeholder_text(&placeholder_text, window, cx)
         });
 
+        self.reconcile_viewed_files(window, cx);
+
         cx.notify();
     }
 
@@ -7326,11 +7580,30 @@ impl GitPanel {
                         .ok();
                 }
             });
+        let is_viewed = self.is_viewed(&repo_path, cx);
+        let viewed_toggle = render_viewed_toggle(
+            ElementId::Name(format!("viewed-{}", repo_path.as_unix_str()).into()),
+            is_viewed,
+            &self.focus_handle,
+            {
+                let git_panel = entity.downgrade();
+                move |window, cx| {
+                    git_panel
+                        .update(cx, |this, cx| {
+                            this.set_viewed(&repo_path, !is_viewed, window, cx);
+                        })
+                        .ok();
+                }
+            },
+        );
+
         Some(
             h_flex()
                 .id("start-slot")
+                .gap_1()
                 .text_lg()
                 .child(checkbox)
+                .child(viewed_toggle)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     // prevent the list item active state triggering when toggling checkbox
                     cx.stop_propagation();
@@ -7803,6 +8076,8 @@ impl GitPanel {
         let is_deleted = status.is_deleted();
         let is_created = status.is_created();
 
+        let is_viewed = self.is_viewed(&entry.repo_path, cx);
+
         let label_color = if status_style == StatusStyle::LabelColor {
             if has_conflict {
                 Color::VersionControlConflict
@@ -7826,11 +8101,20 @@ impl GitPanel {
             Color::Muted
         };
 
+        // A file that has been reviewed recedes, the way a read message does.
+        let (label_color, path_color) = if is_viewed {
+            (Color::Disabled, Color::Disabled)
+        } else {
+            (label_color, path_color)
+        };
+
         let id: ElementId = ElementId::Name(format!("entry_{}_{}", display_name, ix).into());
         let checkbox_wrapper_id: ElementId =
             ElementId::Name(format!("entry_{}_{}_checkbox_wrapper", display_name, ix).into());
         let checkbox_id: ElementId =
             ElementId::Name(format!("entry_{}_{}_checkbox", display_name, ix).into());
+        let viewed_button_id: ElementId =
+            ElementId::Name(format!("entry_{}_{}_viewed", display_name, ix).into());
 
         let stage_status = GitPanel::stage_status_for_entry(entry, &repo);
         let stage_intent = self.stage_intent_for_entry_index(ix);
@@ -7955,6 +8239,21 @@ impl GitPanel {
                     ))
                 })
             })
+            .child(div().flex_none().occlude().child(render_viewed_toggle(
+                viewed_button_id,
+                is_viewed,
+                &self.focus_handle,
+                {
+                    let repo_path = entry.repo_path.clone();
+                    let this = cx.weak_entity();
+                    move |window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.set_viewed(&repo_path, !is_viewed, window, cx);
+                        })
+                        .ok();
+                    }
+                },
+            )))
             .child(
                 div()
                     .id(checkbox_wrapper_id)
@@ -8535,6 +8834,7 @@ impl Render for GitPanel {
                     .on_action(cx.listener(Self::stage_all))
                     .on_action(cx.listener(Self::unstage_all))
                     .on_action(cx.listener(Self::stage_selected))
+                    .on_action(cx.listener(Self::toggle_viewed))
                     .on_action(cx.listener(Self::unstage_selected))
                     .on_action(cx.listener(Self::stage_section))
                     .on_action(cx.listener(Self::unstage_section))
@@ -8644,6 +8944,60 @@ impl Focusable for GitPanel {
 impl EventEmitter<Event> for GitPanel {}
 
 impl EventEmitter<PanelEvent> for GitPanel {}
+
+/// The eye toggle that marks a file viewed, shared by the Git panel's file rows
+/// and the per-file headers in the diff views so both read the same.
+fn render_viewed_toggle(
+    id: ElementId,
+    is_viewed: bool,
+    focus_handle: &FocusHandle,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    IconButton::new(
+        id,
+        if is_viewed {
+            IconName::Eye
+        } else {
+            IconName::EyeOff
+        },
+    )
+    .icon_size(IconSize::Small)
+    .icon_color(if is_viewed {
+        Color::Accent
+    } else {
+        Color::Muted
+    })
+    .shape(ui::IconButtonShape::Square)
+    .tooltip(Tooltip::for_action_title_in(
+        if is_viewed {
+            "Mark as Not Viewed"
+        } else {
+            "Mark as Viewed"
+        },
+        &git::ToggleViewed,
+        focus_handle,
+    ))
+    .on_click(move |_, window, cx| {
+        on_toggle(window, cx);
+        cx.stop_propagation();
+    })
+}
+
+/// Hashes a buffer's text off the main thread, identifying the exact content a
+/// reviewer saw. Hashing the buffer rather than the file on disk keeps unsaved
+/// edits from leaving a file marked viewed against a diff that has changed, and
+/// is the only content channel that works for remote projects.
+async fn hash_buffer_content(
+    buffer: Task<anyhow::Result<Entity<Buffer>>>,
+    cx: &mut AsyncWindowContext,
+) -> Option<ContentId> {
+    let buffer = buffer.await.log_err()?;
+    let rope = buffer.read_with(cx, |buffer, _| buffer.as_rope().clone());
+    Some(
+        cx.background_spawn(async move { ContentId::hash(rope.chunks()) })
+            .await,
+    )
+}
 
 pub(crate) struct GitPanelAddon {
     pub(crate) workspace: WeakEntity<Workspace>,
@@ -9570,6 +9924,118 @@ mod tests {
             })
             .expect("fake repository should exist");
         assert_eq!(commit_count, 0);
+    }
+
+    async fn setup_viewed_files_panel(
+        cx: &mut TestAppContext,
+    ) -> (Arc<FakeFs>, Entity<GitPanel>, VisualTestContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "tracked": "tracked\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("tracked", "old tracked\n".into())],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+
+        let panel = workspace.update_in(&mut cx, GitPanel::new);
+        await_git_panel_entries(&panel, &mut cx).await;
+        (fs, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_viewed_state_is_independent_of_staging(cx: &mut TestAppContext) {
+        let (_fs, panel, mut cx) = setup_viewed_files_panel(cx).await;
+        let path = repo_path("tracked");
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.set_viewed(&path, true, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(&cx, |panel, cx| panel.is_viewed(&path, cx)));
+
+        let entry = panel
+            .read_with(&cx, |panel, _| {
+                let index = entry_index_for_repo_path(panel, &path)?;
+                panel.entries.get(index)?.status_entry().cloned()
+            })
+            .expect("tracked file should be listed");
+
+        // Staging does not change the content under review, so the mark stands.
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            panel.change_file_stage(true, vec![entry.clone()], cx)
+        });
+        cx.run_until_parked();
+        await_git_panel_entries(&panel, &mut cx).await;
+        cx.run_until_parked();
+        assert!(
+            panel.read_with(&cx, |panel, cx| panel.is_viewed(&path, cx)),
+            "staging a file should leave its viewed mark alone"
+        );
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            panel.change_file_stage(false, vec![entry], cx)
+        });
+        cx.run_until_parked();
+        await_git_panel_entries(&panel, &mut cx).await;
+        cx.run_until_parked();
+        assert!(
+            panel.read_with(&cx, |panel, cx| panel.is_viewed(&path, cx)),
+            "unstaging a file should leave its viewed mark alone"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_editing_a_viewed_file_clears_the_mark(cx: &mut TestAppContext) {
+        let (fs, panel, mut cx) = setup_viewed_files_panel(cx).await;
+        let path = repo_path("tracked");
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.set_viewed(&path, true, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(&cx, |panel, cx| panel.is_viewed(&path, cx)));
+
+        // An edit that leaves the line count untouched still changes the diff,
+        // so the mark must not survive it.
+        fs.insert_file(path!("/project/tracked"), b"trackeD\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        await_git_panel_entries(&panel, &mut cx).await;
+        cx.run_until_parked();
+
+        assert!(
+            !panel.read_with(&cx, |panel, cx| panel.is_viewed(&path, cx)),
+            "editing a file should clear its viewed mark"
+        );
     }
 
     #[gpui::test]

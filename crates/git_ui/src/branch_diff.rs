@@ -69,6 +69,10 @@ impl Addon for BranchDiffAddon {
 }
 
 impl BranchDiff {
+    pub(crate) fn diff(&self) -> &Entity<DiffMultibuffer> {
+        &self.diff
+    }
+
     pub(crate) fn register(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
         workspace.register_action(|workspace, _: &DeployBranchDiff, window, cx| {
             Self::deploy_branch_diff(workspace, window, cx)

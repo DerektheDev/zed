@@ -36,6 +36,15 @@ use workspace::{
 };
 use ztracing::instrument;
 
+/// Whether the Git panel has this file marked as viewed. The panel owns that
+/// state for the whole workspace, so every diff view reads it from there.
+fn is_marked_viewed(workspace: &WeakEntity<Workspace>, repo_path: &RepoPath, cx: &App) -> bool {
+    workspace
+        .upgrade()
+        .and_then(|workspace| workspace.read(cx).panel::<GitPanel>(cx))
+        .is_some_and(|panel| panel.read(cx).is_viewed(repo_path, cx))
+}
+
 struct BufferSubscriptions {
     _diff: Entity<BufferDiff>,
     display_buffer: Entity<Buffer>,
@@ -172,6 +181,29 @@ impl DiffMultibuffer {
                 Subscription::join(editor_subscription, review_comment_subscription),
             ),
         }
+    }
+
+    /// Collapses or expands a single file's section, used to hide a diff once
+    /// the reviewer has marked it viewed.
+    pub(crate) fn set_path_folded(
+        &mut self,
+        repo_path: &RepoPath,
+        folded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(subscriptions) = self.buffer_subscriptions.get(repo_path) else {
+            return;
+        };
+        let buffer_id = subscriptions.display_buffer.read(cx).remote_id();
+        self.editor.update(cx, |editor, cx| {
+            editor.rhs_editor().update(cx, |editor, cx| {
+                if folded {
+                    editor.fold_buffer(buffer_id, cx);
+                } else {
+                    editor.unfold_buffer(buffer_id, cx);
+                }
+            });
+        });
     }
 
     pub(crate) fn diff_base<'a>(&'a self, cx: &'a App) -> &'a DiffBase {
@@ -442,6 +474,8 @@ impl DiffMultibuffer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<BufferId> {
+        let repo_path_for_fold = repo_path.clone();
+        let workspace = self.workspace.clone();
         let diff_subscription = cx.subscribe_in(&diff, window, {
             let repo_path = repo_path.clone();
             let path_key = path_key.clone();
@@ -560,6 +594,7 @@ impl DiffMultibuffer {
                 }
                 if is_excerpt_newly_added
                     && (file_status.is_deleted()
+                        || is_marked_viewed(&workspace, &repo_path_for_fold, cx)
                         || (file_status.is_untracked()
                             && GitPanelSettings::get_global(cx).collapse_untracked_diff))
                 {
@@ -716,6 +751,36 @@ impl DiffMultibuffer {
         })?;
 
         Ok(())
+    }
+
+    /// Toggles the viewed mark for the file under the cursor, so a reviewer can
+    /// work through a diff without going back to the panel to tick files off.
+    fn toggle_viewed(
+        &mut self,
+        _: &git::ToggleViewed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project_path) = self.active_project_path(cx) else {
+            return;
+        };
+        let Some(repo) = self.repo(cx) else {
+            return;
+        };
+        let Some(repo_path) = repo.read(cx).project_path_to_repo_path(&project_path, cx) else {
+            return;
+        };
+        let Some(git_panel) = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<GitPanel>(cx))
+        else {
+            return;
+        };
+        git_panel.update(cx, |git_panel, cx| {
+            let viewed = !git_panel.is_viewed(&repo_path, cx);
+            git_panel.set_viewed(&repo_path, viewed, window, cx);
+        });
     }
 
     pub(crate) fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {
@@ -887,6 +952,7 @@ impl Render for DiffMultibuffer {
         div()
             .track_focus(&self.focus_handle)
             .key_context(if is_empty { "EmptyPane" } else { "GitDiff" })
+            .on_action(cx.listener(Self::toggle_viewed))
             .bg(cx.theme().colors().editor_background)
             .flex()
             .items_center()

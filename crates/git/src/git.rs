@@ -71,6 +71,8 @@ actions!(
         StageFile,
         /// Unstages the current file.
         UnstageFile,
+        /// Toggles whether the current file is marked as viewed for review.
+        ToggleViewed,
         // per-section
         /// Stages every entry in the section containing the selected entry.
         StageSection,
